@@ -22,7 +22,7 @@ export function normalizeRollupCheck(value: unknown): CheckOutcomeInput {
   const state = String('state' in raw ? (raw.state ?? '') : '').toLowerCase()
   const conclusion = String('conclusion' in raw ? (raw.conclusion ?? '') : '').toLowerCase()
   const normalizedConclusion =
-    conclusion === 'error' || conclusion === 'startup_failure'
+    conclusion === 'error' || conclusion === 'startup_failure' || conclusion === 'stale'
       ? 'failure'
       : conclusion ||
         (state === 'failure' || state === 'error'
