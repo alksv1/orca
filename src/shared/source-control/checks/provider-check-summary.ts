@@ -20,7 +20,8 @@ const FAILED_CONCLUSIONS = new Set([
   'error',
   'startup_failure',
   'timed_out',
-  'cancelled'
+  'cancelled',
+  'stale'
 ])
 
 /** The single provider-neutral verdict for one check; every check surface must route through it. */
