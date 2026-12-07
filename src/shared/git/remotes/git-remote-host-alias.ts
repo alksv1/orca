@@ -42,6 +42,23 @@ export function foldComparableGitLabHost(host: string): string {
   return normalizeGitLabRemoteHost(foldWwwHostAlias(host))
 }
 
+/** SSH transport omits the API port, so a host matches when either side names no port. */
+export function sameGitRemoteHost(
+  left: string | null | undefined,
+  right: string | null | undefined
+): boolean {
+  if (!left || !right) {
+    return false
+  }
+  const a = normalizeRemoteHost(left)
+  const b = normalizeRemoteHost(right)
+  if (a === b) {
+    return true
+  }
+  const hostnameOf = (host: string): string => host.replace(/:\d+$/, '')
+  return (!a.includes(':') || !b.includes(':')) && hostnameOf(a) === hostnameOf(b)
+}
+
 /** Dotless hosts are unresolved OpenSSH Host aliases; remote -v cannot expand ~/.ssh/config, so mismatches remain unknown. */
 export function isUnresolvedSshHostAlias(host: string): boolean {
   return !normalizeRemoteHost(host).includes('.')
