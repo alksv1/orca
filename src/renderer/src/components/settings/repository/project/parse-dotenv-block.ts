@@ -5,21 +5,60 @@ export type ParsedDotenvBlock = {
   skippedCount: number
 }
 
+const DOUBLE_QUOTE_ESCAPES: Record<string, string> = {
+  '\\': '\\',
+  '"': '"',
+  n: '\n',
+  r: '\r',
+  t: '\t'
+}
+
+function isCommentTail(rest: string): boolean {
+  const tail = rest.trim()
+  return tail === '' || tail.startsWith('#')
+}
+
+function readQuoted(raw: string, quote: string): string | null {
+  let value = ''
+  for (let index = 1; index < raw.length; index += 1) {
+    const char = raw[index]
+    if (quote === '"' && char === '\\') {
+      const next = raw[index + 1]
+      if (next === undefined) {
+        return null
+      }
+      value += DOUBLE_QUOTE_ESCAPES[next] ?? `\\${next}`
+      index += 1
+      continue
+    }
+    if (char === quote) {
+      return isCommentTail(raw.slice(index + 1)) ? value : null
+    }
+    value += char
+  }
+  return null
+}
+
+/** Unquoted `#` starts a comment only at the value start or after whitespace, so URL fragments survive. */
+function stripUnquotedComment(raw: string): string {
+  for (let index = 0; index < raw.length; index += 1) {
+    if (raw[index] === '#' && (index === 0 || /\s/.test(raw[index - 1]))) {
+      return raw.slice(0, index)
+    }
+  }
+  return raw
+}
+
 function unquoteDotenvValue(raw: string): string {
   const trimmed = raw.trim()
-  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
-    return trimmed
-      .slice(1, -1)
-      .replace(/\\n/g, '\n')
-      .replace(/\\r/g, '\r')
-      .replace(/\\t/g, '\t')
-      .replace(/\\"/g, '"')
-      .replace(/\\\\/g, '\\')
+  const quote = trimmed[0]
+  if (quote === '"' || quote === "'") {
+    const quoted = readQuoted(trimmed, quote)
+    if (quoted !== null) {
+      return quoted
+    }
   }
-  if (trimmed.length >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")) {
-    return trimmed.slice(1, -1)
-  }
-  return trimmed
+  return stripUnquotedComment(trimmed).trimEnd()
 }
 
 /** Parses KEY=VALUE lines from pasted or imported .env content. */
