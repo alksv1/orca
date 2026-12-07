@@ -56,7 +56,8 @@ describe('syncForkDefaultBranch', () => {
 
     expect(result).toMatchObject({ status: 'synced', branchName: 'main', behind: 3 })
     expect(pushes).toEqual([['push', 'origin', `${UPSTREAM_OID}:refs/heads/main`]])
-    expect(urlReads).toEqual(['upstream'])
+    // origin is read to confirm both remotes share a host.
+    expect(urlReads).toEqual(['upstream', 'origin'])
   })
 
   it('syncs a fork whose saved upstream is its own project identity when GitHub confirms the parent', async () => {
@@ -144,5 +145,169 @@ describe('syncForkDefaultBranch', () => {
 
     expect(result).toMatchObject({ status: 'blocked', reason: 'upstream-mismatch' })
     expect(pushes).toEqual([])
+  })
+
+  it.each([
+    ['https://github.com/fork-owner/orca.git', 'https://ghes.company.test/stablyai/orca.git'],
+    ['https://ghes.company.test/fork-owner/orca.git', 'https://github.com/stablyai/orca.git']
+  ])('blocks when origin %s and upstream %s are on different hosts', async (origin, upstream) => {
+    const { runGit, pushes } = forkRunner({ origin, upstream })
+
+    const result = await syncForkDefaultBranch(runGit, {
+      expectedUpstream: { owner: 'stablyai', repo: 'orca', host: 'ghes.company.test' }
+    })
+
+    expect(result).toMatchObject({ status: 'blocked', reason: 'upstream-mismatch' })
+    expect(pushes).toEqual([])
+  })
+
+  it('syncs a GitHub Enterprise fork whose HTTPS upstream keeps the saved host', async () => {
+    const { runGit, pushes } = forkRunner({
+      origin: 'https://ghes.company.test/Fork-Owner/orca.git',
+      upstream: 'https://GHES.company.test/stablyai/orca.git/'
+    })
+
+    const result = await syncForkDefaultBranch(runGit, {
+      expectedUpstream: { owner: 'StablyAI', repo: 'orca', host: 'ghes.company.test' }
+    })
+
+    expect(result).toMatchObject({ status: 'synced', branchName: 'main', behind: 3 })
+    expect(pushes).toEqual([['push', 'origin', `${UPSTREAM_OID}:refs/heads/main`]])
+  })
+
+  it('syncs a GitHub Enterprise fork over SCP-style SSH without a saved host', async () => {
+    const { runGit, pushes } = forkRunner({
+      origin: 'git@ghes.company.test:Fork-Owner/orca.git',
+      upstream: 'git@ghes.company.test:StablyAI/orca'
+    })
+
+    const result = await syncForkDefaultBranch(runGit, {
+      expectedUpstream: { owner: 'stablyai', repo: 'orca' }
+    })
+
+    expect(result).toMatchObject({ status: 'synced', branchName: 'main', behind: 3 })
+    expect(pushes).toEqual([['push', 'origin', `${UPSTREAM_OID}:refs/heads/main`]])
+  })
+
+  it('syncs a GitHub Enterprise fork bound to itself when the Enterprise parent lookup confirms it', async () => {
+    const { runGit, pushes } = forkRunner({
+      origin: 'git@ghes.company.test:Fork-Owner/orca.git',
+      upstream: 'https://ghes.company.test/stablyai/orca.git'
+    })
+    const lookedUp: string[] = []
+
+    const result = await syncForkDefaultBranch(runGit, {
+      expectedUpstream: { owner: 'fork-owner', repo: 'orca', host: 'ghes.company.test' },
+      resolveForkParent: async (originPath) => {
+        lookedUp.push(originPath)
+        return { owner: 'StablyAI', repo: 'orca', host: 'ghes.company.test' }
+      }
+    })
+
+    expect(result).toMatchObject({ status: 'synced', branchName: 'main', behind: 3 })
+    expect(pushes).toEqual([['push', 'origin', `${UPSTREAM_OID}:refs/heads/main`]])
+    expect(lookedUp).toEqual(['fork-owner/orca'])
+  })
+
+  it('blocks an Enterprise self-bound fork when the resolved parent is on another host', async () => {
+    const { runGit, pushes } = forkRunner({
+      origin: 'git@ghes.company.test:Fork-Owner/orca.git',
+      upstream: 'https://ghes.company.test/stablyai/orca.git'
+    })
+
+    const result = await syncForkDefaultBranch(runGit, {
+      expectedUpstream: { owner: 'fork-owner', repo: 'orca', host: 'ghes.company.test' },
+      resolveForkParent: async () => ({ owner: 'stablyai', repo: 'orca', host: 'github.com' })
+    })
+
+    expect(result).toMatchObject({ status: 'blocked', reason: 'upstream-mismatch' })
+    expect(pushes).toEqual([])
+  })
+
+  it('syncs an SSH origin that is an OpenSSH Host alias for the upstream host', async () => {
+    const { runGit, pushes } = forkRunner({
+      origin: 'git@github-work:fork-owner/orca.git',
+      upstream: 'https://github.com/stablyai/orca.git'
+    })
+    const aliases: string[] = []
+
+    const result = await syncForkDefaultBranch(runGit, {
+      expectedUpstream: { owner: 'stablyai', repo: 'orca' },
+      resolveHostAlias: async (alias) => {
+        aliases.push(alias)
+        return 'github.com'
+      }
+    })
+
+    expect(result).toMatchObject({ status: 'synced', branchName: 'main', behind: 3 })
+    expect(pushes).toEqual([['push', 'origin', `${UPSTREAM_OID}:refs/heads/main`]])
+    expect(aliases).toEqual(['github-work'])
+  })
+
+  it('never treats an unexpanded SSH alias as the expected host', async () => {
+    const { runGit, pushes } = forkRunner({
+      origin: 'git@github-work:fork-owner/orca.git',
+      upstream: 'https://github.com/stablyai/orca.git'
+    })
+
+    const result = await syncForkDefaultBranch(runGit, {
+      expectedUpstream: { owner: 'stablyai', repo: 'orca' }
+    })
+
+    expect(result).toMatchObject({ status: 'synced', branchName: 'main', behind: 3 })
+    expect(pushes).toEqual([['push', 'origin', `${UPSTREAM_OID}:refs/heads/main`]])
+  })
+
+  it('blocks when an SSH alias resolves to a host other than the saved upstream host', async () => {
+    const { runGit, pushes } = forkRunner({
+      origin: 'git@github-work:fork-owner/orca.git',
+      upstream: 'https://github.com/stablyai/orca.git'
+    })
+
+    const result = await syncForkDefaultBranch(runGit, {
+      expectedUpstream: { owner: 'stablyai', repo: 'orca', host: 'github.com' },
+      resolveHostAlias: async () => 'ghes.company.test'
+    })
+
+    expect(result).toMatchObject({ status: 'blocked', reason: 'upstream-mismatch' })
+    expect(pushes).toEqual([])
+  })
+
+  it.each([
+    [
+      'https://ghes.company.test:8443/Fork-Owner/orca.git',
+      'https://ghes.company.test/stablyai/orca.git'
+    ],
+    [
+      'https://ghes.company.test/Fork-Owner/orca.git',
+      'https://ghes.company.test:9443/stablyai/orca.git'
+    ],
+    [
+      'https://ghes.company.test:8443/Fork-Owner/orca.git',
+      'https://ghes.company.test:9443/stablyai/orca.git'
+    ]
+  ])('blocks HTTPS remotes %s and %s that name different ports', async (origin, upstream) => {
+    const { runGit, pushes } = forkRunner({ origin, upstream })
+
+    const result = await syncForkDefaultBranch(runGit, {
+      expectedUpstream: { owner: 'stablyai', repo: 'orca', host: 'ghes.company.test' }
+    })
+
+    expect(result).toMatchObject({ status: 'blocked', reason: 'upstream-mismatch' })
+    expect(pushes).toEqual([])
+  })
+
+  it('syncs SSH and port-carrying HTTPS remotes for the same Enterprise host', async () => {
+    const { runGit, pushes } = forkRunner({
+      origin: 'git@ghes.company.test:Fork-Owner/orca.git',
+      upstream: 'https://ghes.company.test:8443/stablyai/orca.git'
+    })
+
+    const result = await syncForkDefaultBranch(runGit, {
+      expectedUpstream: { owner: 'stablyai', repo: 'orca', host: 'ghes.company.test' }
+    })
+
+    expect(result).toMatchObject({ status: 'synced', branchName: 'main', behind: 3 })
+    expect(pushes).toEqual([['push', 'origin', `${UPSTREAM_OID}:refs/heads/main`]])
   })
 })

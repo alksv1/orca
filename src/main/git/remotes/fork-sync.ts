@@ -11,6 +11,7 @@ import {
 } from '../command-runner/git-runtime-options'
 import { gitExecFileAsync } from '../command-runner/git-exec-file'
 import { abortSignalWithTimeout } from '../../lib/abort-signal-with-timeout'
+import { resolveSshConfigHostname } from '../../github/repositories/github-ssh-host-alias-resolution'
 
 export type GitSyncForkOptions = GitRuntimeOptions & {
   resolveForkParent?: (
@@ -36,6 +37,13 @@ export async function gitSyncForkDefaultBranch(
         }),
       {
         expectedUpstream,
+        resolveHostAlias: async (aliasHost) => {
+          const resolved = await resolveSshConfigHostname(aliasHost, {
+            repoPath: worktreePath,
+            ...(options.wslDistro ? { wslDistro: options.wslDistro } : {})
+          })
+          return resolved.resolved ? resolved.hostname : null
+        },
         ...(resolveForkParent
           ? { resolveForkParent: (originPath) => resolveForkParent(originPath, signal) }
           : {})

@@ -152,7 +152,9 @@ export const GitForkSync = lazyZodSchema(() =>
   WorktreeSelector.extend({
     expectedUpstream: z.object({
       owner: z.string().trim().min(1),
-      repo: z.string().trim().min(1)
+      repo: z.string().trim().min(1),
+      // GitHub Enterprise hosts must not collapse into github.com during fork sync validation.
+      host: z.string().trim().min(1).optional()
     })
   })
 )
