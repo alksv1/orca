@@ -3,7 +3,11 @@
 import type { Store } from '../../persistence/loading-store/store'
 import type { WorktreeMeta } from '../../../shared/worktree/meta-types'
 import type { GitPushTarget } from '../../../shared/worktree/types'
-import { parseGitHubOwnerRepo } from '../../github/repositories/github-remote-identity-parsing'
+import {
+  parseGitHubRemoteIdentity,
+  remoteUrlUsesSshTransport
+} from '../../github/repositories/github-remote-identity-parsing'
+import { githubRepoIdentityKey } from '../../../shared/github/repositories/repository-identity-key'
 import { getRepoIdFromWorktreeId } from '../../../shared/worktree/id'
 import { iterateProcessOutputLines } from '../../../shared/process-observation/process-output-field-scanner'
 
@@ -14,17 +18,62 @@ export type GitRemoteExec = (
 export type WorktreePushTargetStore = Pick<Store, 'getAllWorktreeMeta'> &
   Partial<Pick<Store, 'setWorktreeMeta' | 'getRepos' | 'getAllWorktreeMetaForHost'>>
 
+function isSshAliasHost(host: string): boolean {
+  const normalized = host.trim().toLowerCase()
+  return normalized.startsWith('ssh.') && normalized.slice(4).includes('.')
+}
+
+function comparableGitHubRemoteHost(host: string, foldsSshAlias: boolean): string {
+  const normalized = host.trim().toLowerCase()
+  // Fold ssh.<host> only for standard SSH-over-443 and default-port aliases.
+  return foldsSshAlias && isSshAliasHost(normalized) ? normalized.slice(4) : normalized
+}
+
+function parseSshEndpoint(remoteUrl: string): { port: string; foldsSshAlias: boolean } | null {
+  if (!remoteUrlUsesSshTransport(remoteUrl)) {
+    return null
+  }
+  if (!remoteUrl.includes('://')) {
+    return { port: '22', foldsSshAlias: true }
+  }
+  try {
+    const url = new URL(remoteUrl)
+    const rawPort = url.port || '22'
+    const foldsSshAlias = (rawPort === '22' || rawPort === '443') && isSshAliasHost(url.hostname)
+    return { port: foldsSshAlias ? '22' : rawPort, foldsSshAlias }
+  } catch {
+    return { port: '22', foldsSshAlias: true }
+  }
+}
+
 export function sameGitHubRemoteUrl(left: string, right: string): boolean {
-  if (left === right) {
+  const trimmedLeft = left.trim()
+  const trimmedRight = right.trim()
+  if (!trimmedLeft || !trimmedRight) {
+    return false
+  }
+  if (trimmedLeft === trimmedRight) {
     return true
   }
-  const parsedLeft = parseGitHubOwnerRepo(left)
-  const parsedRight = parseGitHubOwnerRepo(right)
-  return Boolean(
-    parsedLeft &&
-    parsedRight &&
-    parsedLeft.owner.toLowerCase() === parsedRight.owner.toLowerCase() &&
-    parsedLeft.repo.toLowerCase() === parsedRight.repo.toLowerCase()
+  const parsedLeft = parseGitHubRemoteIdentity(trimmedLeft)
+  const parsedRight = parseGitHubRemoteIdentity(trimmedRight)
+  if (!parsedLeft || !parsedRight) {
+    return false
+  }
+  const leftSsh = parseSshEndpoint(trimmedLeft)
+  const rightSsh = parseSshEndpoint(trimmedRight)
+  if (leftSsh && rightSsh && leftSsh.port !== rightSsh.port) {
+    return false
+  }
+  return (
+    githubRepoIdentityKey({
+      ...parsedLeft,
+      host: comparableGitHubRemoteHost(parsedLeft.host, leftSsh?.foldsSshAlias === true)
+    }) ===
+    githubRepoIdentityKey({
+      ...parsedRight,
+      host: comparableGitHubRemoteHost(parsedRight.host, rightSsh?.foldsSshAlias === true)
+    })
   )
 }
 
@@ -97,7 +146,11 @@ export async function hasBranchConfigUsingRemote(
   options: { requireExistingBranch?: boolean } = {}
 ): Promise<boolean> {
   const branchNames = (await listBranchRemoteConfig(execGit, repoPath))
-    .filter(({ value }) => value === target.remoteName || value === target.remoteUrl)
+    .filter(
+      ({ value }) =>
+        value === target.remoteName ||
+        (typeof target.remoteUrl === 'string' && sameGitHubRemoteUrl(value, target.remoteUrl))
+    )
     .map(({ branchName }) => branchName)
   if (branchNames.length === 0) {
     return false

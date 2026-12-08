@@ -1,13 +1,66 @@
 import type { GitPushTarget } from '../../worktree/types'
 
 const SAFE_REMOTE_NAME_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
-const GITHUB_CLONE_URL = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\.git$/
-const GITHUB_SSH_URL = /^git@github\.com:[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\.git$/
+const DNS_LABEL = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/
+const NUMERIC_OR_HEX_TLD = /^(?:\d+|0x[0-9a-f]*)$/i
+const SAFE_REPO_SEGMENT = /^[A-Za-z0-9_.-]+$/
+const HTTPS_REMOTE_URL = /^https:\/\/([^/:@?#\\]+)(?::(\d{1,5}))?\/([^/?#\\]+)\/([^/?#\\]+)$/
+const SCP_SSH_REMOTE_URL = /^git@([^/:@?#\\]+):([^/?#\\]+)\/([^/?#\\]+)$/
+const SSH_REMOTE_URL = /^ssh:\/\/git@([^/:@?#\\]+)(?::(\d{1,5}))?\/([^/?#\\]+)\/([^/?#\\]+)$/
+const MAX_REMOTE_URL_LENGTH = 2048
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null
+}
 
 function assertString(value: unknown, name: string): asserts value is string {
   if (typeof value !== 'string') {
     throw new Error(`Invalid PR push target ${name}.`)
   }
+}
+
+function isValidRemoteHostname(host: string): boolean {
+  if (host.length > 253) {
+    return false
+  }
+  const labels = host.split('.')
+  if (labels.length < 2 || !labels.every((label) => DNS_LABEL.test(label))) {
+    return false
+  }
+  // Reject decimal/octal/hex IPv4 literals (WHATWG "ends in a number") and RFC 6761 .localhost.
+  const tld = labels.at(-1)
+  return tld !== undefined && tld.toLowerCase() !== 'localhost' && !NUMERIC_OR_HEX_TLD.test(tld)
+}
+
+function isValidPort(port: string): boolean {
+  return /^[1-9]\d{0,4}$/.test(port) && Number(port) <= 65535
+}
+
+function isValidRepoPath(owner: string, rawRepo: string): boolean {
+  if (!SAFE_REPO_SEGMENT.test(owner) || owner === '.' || owner === '..') {
+    return false
+  }
+  if (!SAFE_REPO_SEGMENT.test(rawRepo)) {
+    return false
+  }
+  const repo = rawRepo.replace(/\.git$/i, '')
+  return repo.length > 0 && repo !== '.' && repo !== '..'
+}
+
+function isValidRemoteParts(
+  host: string | undefined,
+  port: string | undefined,
+  owner: string | undefined,
+  rawRepo: string | undefined
+): boolean {
+  return (
+    host !== undefined &&
+    owner !== undefined &&
+    rawRepo !== undefined &&
+    isValidRemoteHostname(host) &&
+    (port === undefined || isValidPort(port)) &&
+    isValidRepoPath(owner, rawRepo)
+  )
 }
 
 export function isSafeGitRemoteName(remoteName: string): boolean {
@@ -27,25 +80,33 @@ export function isSafeGitRemoteName(remoteName: string): boolean {
 
 // Relay git.exec can add fork remotes; use the same URL rule as push-target RPCs.
 export function isSafePushTargetRemoteUrl(remoteUrl: string): boolean {
-  return GITHUB_CLONE_URL.test(remoteUrl) || GITHUB_SSH_URL.test(remoteUrl)
+  if (remoteUrl.length > MAX_REMOTE_URL_LENGTH) {
+    return false
+  }
+  const urlMatch = HTTPS_REMOTE_URL.exec(remoteUrl) ?? SSH_REMOTE_URL.exec(remoteUrl)
+  if (urlMatch) {
+    return isValidRemoteParts(urlMatch[1], urlMatch[2], urlMatch[3], urlMatch[4])
+  }
+  const scpMatch = SCP_SSH_REMOTE_URL.exec(remoteUrl)
+  return scpMatch ? isValidRemoteParts(scpMatch[1], undefined, scpMatch[2], scpMatch[3]) : false
 }
 
 export function assertValidGitPushTarget(target: unknown): asserts target is GitPushTarget {
-  if (typeof target !== 'object' || target === null) {
+  if (!isPlainRecord(target)) {
     throw new Error('Invalid PR push target.')
   }
-  const candidate = target as Record<string, unknown>
-  assertString(candidate.remoteName, 'remote name')
-  assertString(candidate.branchName, 'branch name')
-  if (!isSafeGitRemoteName(candidate.remoteName)) {
-    throw new Error(`Invalid git remote name: ${candidate.remoteName}`)
+  const { remoteName, branchName, remoteUrl } = target
+  assertString(remoteName, 'remote name')
+  assertString(branchName, 'branch name')
+  if (!isSafeGitRemoteName(remoteName)) {
+    throw new Error(`Invalid git remote name: ${remoteName}`)
   }
-  if (!candidate.branchName || candidate.branchName.startsWith('-')) {
-    throw new Error(`Invalid git branch name: ${candidate.branchName}`)
+  if (!branchName || branchName.startsWith('-')) {
+    throw new Error(`Invalid git branch name: ${branchName}`)
   }
-  if (candidate.remoteUrl !== undefined) {
-    assertString(candidate.remoteUrl, 'remote URL')
-    if (!isSafePushTargetRemoteUrl(candidate.remoteUrl)) {
+  if (remoteUrl !== undefined) {
+    assertString(remoteUrl, 'remote URL')
+    if (!isSafePushTargetRemoteUrl(remoteUrl)) {
       throw new Error('Invalid PR push target remote URL.')
     }
   }
