@@ -39,6 +39,7 @@ export type ForgeReviewForBranchInput = ForgeProviderRepositoryContext & {
   // The inspected checkout HEAD scopes implicit merged-review visibility.
   currentHeadOid?: string | null
   userRefresh?: boolean
+  includeMergedHistory?: boolean
 }
 
 export type ForgeReviewByNumberInput = ForgeProviderRepositoryContext & {
@@ -193,10 +194,10 @@ const bitbucketForgeProvider = {
   id: 'bitbucket',
   supportsReviewCreation: true,
   resolveRepository: async (context) =>
-    (await import('../bitbucket/client')).getBitbucketRepoSlug(
+    (await import('../bitbucket/repository-ref')).getBitbucketRepoRef(
       context.repoPath,
       forgeConnectionId(context),
-      ...hostedReviewExecutionArgs(context)
+      getHostedReviewLocalGitOptions(context)
     ),
   async getReviewForBranch(input) {
     // Lookup failure is unavailable, never proof no review exists.
@@ -206,7 +207,7 @@ const bitbucketForgeProvider = {
       input.branch,
       input.linkedReviewNumber ?? null,
       forgeConnectionId(input),
-      ...hostedReviewExecutionArgs(input)
+      input
     )
     return pr ? mapBitbucketReview(pr) : null
   },

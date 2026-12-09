@@ -10,10 +10,13 @@ import {
 } from '../../shared/source-control/hosted-review/hosted-review-contracts'
 import { assertRemoteUrlReadable } from '../git/remotes/remote-url-probe'
 import { forgetGiteaPullRequestReads } from '../gitea/pull-request-read-forgetting'
-import type { ForgeProviderId } from './forge-provider'
+import type { ForgeProvider, ForgeProviderId } from './forge-provider'
 import { getForgeProviderForRepository } from './forge-provider-detection'
 import { hostedReviewSshConnectionId } from './hosted-review-execution-host'
-import { readHostedReviewBranchCache } from './hosted-review-branch-cache'
+import {
+  peekHostedReviewBranchCache,
+  readHostedReviewBranchCache
+} from './hosted-review-branch-cache'
 import {
   getHostedReviewLocalGitOptions,
   type HostedReviewExecutionOptions
@@ -46,25 +49,52 @@ export async function getHostedReviewForBranch(
   return (await readHostedReviewForBranch(input)).review
 }
 
+type HostedReviewBranchInput = {
+  repoPath: string
+  executionHostId: ExecutionHostId
+  branch: string
+  creationBaseBranch?: string
+  linkedGitHubPR?: number | null
+  fallbackGitHubPR?: number | null
+  linkedGitLabMR?: number | null
+  linkedBitbucketPR?: number | null
+  linkedAzureDevOpsPR?: number | null
+  linkedGiteaPR?: number | null
+  currentHeadOid?: string | null
+  /** Selected-worktree surfaces earn per-minute pacing (#11532). */
+  active?: boolean
+  force?: boolean
+  userRefresh?: boolean
+  requireFreshAbsence?: boolean
+  includeMergedHistory?: boolean
+} & HostedReviewExecutionOptions
+
+function resolveBranchCacheIdentity(input: HostedReviewBranchInput) {
+  const options = getHostedReviewLocalGitOptions(input)
+  const context = githubRepoContext(
+    input.repoPath,
+    hostedReviewSshConnectionId(input.executionHostId),
+    options
+  )
+  return {
+    ...input,
+    branch: input.branch.replace(/^refs\/heads\//, ''),
+    localGitExecOptions: { ...options, ghAccount: context.ghAccount }
+  }
+}
+
+export function readCachedHostedReviewForBranch(
+  input: HostedReviewBranchInput
+): HostedReviewInfo | null {
+  return peekHostedReviewBranchCache(
+    resolveBranchCacheIdentity(input),
+    input.currentHeadOid?.trim() || null
+  )
+}
+
 export async function readHostedReviewForBranch(
-  input: {
-    repoPath: string
-    executionHostId: ExecutionHostId
-    branch: string
-    creationBaseBranch?: string
-    linkedGitHubPR?: number | null
-    fallbackGitHubPR?: number | null
-    linkedGitLabMR?: number | null
-    linkedBitbucketPR?: number | null
-    linkedAzureDevOpsPR?: number | null
-    linkedGiteaPR?: number | null
-    currentHeadOid?: string | null
-    /** Selected-worktree surfaces earn per-minute pacing (#11532). */
-    active?: boolean
-    force?: boolean
-    userRefresh?: boolean
-    requireFreshAbsence?: boolean
-  } & HostedReviewExecutionOptions
+  input: HostedReviewBranchInput,
+  resolvedProvider?: ForgeProvider
 ): Promise<HostedReviewForBranchOutcome> {
   const branchName = input.branch.replace(/^refs\/heads\//, '')
   // Detached HEAD skips branch lookup but still permits exact provider ids.
@@ -85,27 +115,14 @@ export async function readHostedReviewForBranch(
     input.repoPath,
     connectionId,
     getHostedReviewLocalGitOptions(input),
-    async () => {
-      const context = githubRepoContext(
-        input.repoPath,
-        connectionId,
-        getHostedReviewLocalGitOptions(input)
-      )
-      return lookup({
-        ...input,
-        localGitExecOptions: {
-          ...getHostedReviewLocalGitOptions(input),
-          ghAccount: context.ghAccount
-        }
-      })
-    }
+    () => lookup(resolveBranchCacheIdentity(input))
   )
 
   function lookup(resolvedInput: Parameters<typeof readHostedReviewForBranch>[0]) {
     const headOid = input.currentHeadOid?.trim() || null
     // Cache review API results by the resolved account and execution identity (#11532).
     return readHostedReviewBranchCache(
-      { ...resolvedInput, branch: branchName },
+      resolvedInput,
       {
         headOid,
         ...(input.active === true ? { active: true } : {}),
@@ -114,11 +131,13 @@ export async function readHostedReviewForBranch(
         ...(input.requireFreshAbsence === true ? { requireFreshAbsence: true } : {})
       },
       async () => {
-        const provider = await getForgeProviderForRepository({
-          repoPath: input.repoPath,
-          executionHostId: input.executionHostId,
-          ...(input.localGitExecOptions ? { localGitExecOptions: input.localGitExecOptions } : {})
-        })
+        const provider =
+          resolvedProvider ??
+          (await getForgeProviderForRepository({
+            repoPath: input.repoPath,
+            executionHostId: input.executionHostId,
+            ...(input.localGitExecOptions ? { localGitExecOptions: input.localGitExecOptions } : {})
+          }))
         if (!provider) {
           // Detection swallows errors; probe reachability first so timeouts/relay loss cannot cache definitive no-review (P1-D).
           await assertRemoteUrlReadable({
@@ -146,6 +165,7 @@ export async function readHostedReviewForBranch(
             ? { localGitExecOptions: providerOptions.localGitExecOptions }
             : {}),
           currentHeadOid: headOid,
+          ...(input.includeMergedHistory === true ? { includeMergedHistory: true } : {}),
           ...(input.userRefresh === true ? { userRefresh: true } : {}),
           ...reviewLinkForProvider(input, provider.id)
         })

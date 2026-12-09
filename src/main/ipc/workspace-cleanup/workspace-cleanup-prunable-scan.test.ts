@@ -4,7 +4,7 @@ import { chmod, mkdir, mkdtemp, readFile, realpath, rm, unlink, writeFile } from
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { installRealWorkerThreadChildProcesses } from '../../worker-thread-child-process/worker-thread-child-process-real.test-fixtures'
 import type { Repo } from '../../../shared/repository/repo-types'
 import {
@@ -96,6 +96,8 @@ beforeEach(async () => {
   scratchDir = await realpath(await mkdtemp(join(tmpdir(), 'orca-cleanup-prunable-')))
 })
 afterEach(async () => {
+  vi.unstubAllGlobals()
+  vi.unstubAllEnvs()
   await Promise.all(
     restoreChmodPaths
       .splice(0)
@@ -103,6 +105,63 @@ afterEach(async () => {
       .map((dir) => chmod(dir, 0o755).catch(noop))
   )
   await removeTree(scratchDir)
+})
+
+it('uses the archived Forgejo review head when cleanup scans a branch that received another push after merge', async () => {
+  const repoPath = join(scratchDir, 'repo')
+  const worktreePath = join(scratchDir, 'feature')
+  await initRepo(repoPath)
+  await git(['remote', 'add', 'origin', 'https://codeberg.org/team/cleanup-proof.git'], repoPath)
+  await addWt(repoPath, worktreePath, 'feature')
+  const mergedHead = await commitFile(worktreePath, 'seed.txt', 'reviewed\n')
+  const newerHead = await commitFile(worktreePath, 'new.txt', 'committed after merge\n')
+  await git(['reset', '--hard', mergedHead], worktreePath)
+  const squashHead = await commitFile(repoPath, 'seed.txt', 'reviewed and edited when landing\n')
+  await git(['update-ref', 'refs/remotes/origin/main', squashHead], repoPath)
+
+  vi.stubEnv('ORCA_GITEA_API_BASE_URL', 'https://codeberg.org/api/v1')
+  vi.stubGlobal('fetch', (input: URL) => {
+    switch (input.pathname) {
+      case '/api/v1/repos/team/cleanup-proof/pulls':
+        return Response.json([
+          {
+            number: 42,
+            title: 'Review',
+            state: 'closed',
+            merged: true,
+            html_url: 'https://codeberg.org/team/cleanup-proof/pulls/42',
+            head: { ref: 'feature', sha: newerHead, repo: { full_name: 'team/cleanup-proof' } },
+            base: { ref: 'main', repo: { full_name: 'team/cleanup-proof' } }
+          }
+        ])
+      case '/api/v1/repos/team/cleanup-proof/git/refs/pull/42/head':
+        return Response.json([{ ref: 'refs/pull/42/head', object: { sha: mergedHead } }])
+      default:
+        return new Response(null, { status: 404 })
+    }
+  })
+
+  const store = createScanStore(makeRepo(repoPath))
+  const listed = (await listWorktreesStrict(repoPath)).find((row) =>
+    areWorktreePathsEqual(row.path, worktreePath)
+  )!
+  const scan = async () =>
+    (await scanWorkspaceCleanup(store, { worktreeId: `repo-1::${listed.path}` })).candidates[0]
+  const merged = await scan()
+  expect(merged.git.merge).toMatchObject({
+    headInDefaultBranch: false,
+    mergedReview: { provider: 'gitea', number: 42, containsHead: true, headOid: mergedHead }
+  })
+  expect(merged.reasons).toContain('merged')
+
+  await git(['reset', '--hard', newerHead], worktreePath)
+  const diverged = await scan()
+  expect(diverged.git.merge).toMatchObject({
+    headInDefaultBranch: false,
+    mergedReview: { provider: 'gitea', number: 42, containsHead: false }
+  })
+  expect(diverged.reasons).not.toContain('merged')
+  expect(diverged.blockers).toContain('unpushed-commits')
 })
 
 describe('workspace cleanup scan and guarded unregistration for missing prunable worktrees', () => {

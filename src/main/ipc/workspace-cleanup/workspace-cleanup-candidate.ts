@@ -3,10 +3,7 @@ import type { Repo } from '../../../shared/repository/repo-types'
 import type { Worktree } from '../../../shared/worktree/types'
 import { getWorktreeExecutionHostId } from '../../../shared/execution-host/execution-host'
 import type { PRInfo } from '../../../shared/github/pull-requests/pull-request-types'
-import {
-  readWorkspaceReviewPR,
-  type PRCacheView
-} from '../../../shared/sidebar-list/feed-facts/workspace-review-facts'
+import type { PRCacheView } from '../../../shared/sidebar-list/feed-facts/workspace-review-facts'
 import {
   createWorkspaceCleanupFingerprint,
   getWorkspaceCleanupAutomationRunReasons,
@@ -34,6 +31,10 @@ import type { WorkspaceCleanupReleasedWorker } from './workspace-cleanup-orchest
 import type { WorkspaceCleanupRepoRefs } from './workspace-cleanup-merge-evidence'
 import type { WorkspaceCleanupRepoEvidenceReuse } from './workspace-cleanup-git-evidence-reuse'
 import type { LocalProjectWorktreeGitOptions } from '../../workspaces/execution-host/project-runtime-git-options'
+import {
+  readWorkspaceCleanupReview,
+  type WorkspaceCleanupHostedReview
+} from './workspace-cleanup-hosted-reviews'
 
 export async function buildWorkspaceCleanupCandidate(args: {
   repo: Repo
@@ -41,6 +42,7 @@ export async function buildWorkspaceCleanupCandidate(args: {
   scannedAt: number
   route: WorkspaceCleanupGitRoute
   prCache: PRCacheView<PRInfo>
+  hostedReview?: WorkspaceCleanupHostedReview
   skipGit: boolean
   forceGitCheck: boolean
   findAutomationRun: WorkspaceCleanupAutomationRunLookup
@@ -76,8 +78,11 @@ export async function buildWorkspaceCleanupCandidate(args: {
   if (worktree.isPinned) {
     blockers.push('pinned')
   }
-  if (!repoIsFolder && !worktree.isMainWorktree && hasOpenCachedGitHubPR(worktree, repo, prCache)) {
-    blockers.push('open-pr')
+  if (!repoIsFolder && !worktree.isMainWorktree) {
+    const state = readWorkspaceCleanupReview(worktree, repo, prCache, args.hostedReview)?.state
+    if (state === 'open' || state === 'draft') {
+      blockers.push('open-pr')
+    }
   }
 
   const localContext = buildWorkspaceCleanupLocalContext(worktree)
@@ -101,8 +106,11 @@ export async function buildWorkspaceCleanupCandidate(args: {
         repoRefs,
         signal,
         coordinatorBranch,
-        reuse ? (parts) => reuse.read(worktree, coordinatorBranch, parts) : undefined,
-        args.localGitOptions
+        reuse
+          ? (parts) => reuse.read(worktree, coordinatorBranch, parts, args.hostedReview)
+          : undefined,
+        args.localGitOptions,
+        args.hostedReview
       )
   appendWorkspaceCleanupItems(blockers, gitEvidence.blockers)
   appendWorkspaceCleanupItems(reasons, getWorkspaceCleanupMergeReasons(gitEvidence.merge))
@@ -264,16 +272,6 @@ function shouldReadWorkspaceCleanupGitEvidence(args: {
 
   // Inactivity drives recommendations; Git evidence guards dirty and local-only work during removal.
   return true
-}
-
-// Only GitHub PR state is cached in main today; non-GitHub providers have no persisted main cache.
-function hasOpenCachedGitHubPR(
-  worktree: Worktree,
-  repo: Repo,
-  prCache: PRCacheView<PRInfo>
-): boolean {
-  const state = readWorkspaceReviewPR(worktree, repo, prCache)?.state
-  return state === 'open' || state === 'draft'
 }
 
 function uniqueWorkspaceCleanupBlockers(

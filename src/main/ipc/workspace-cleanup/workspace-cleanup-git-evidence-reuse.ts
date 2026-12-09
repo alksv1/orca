@@ -3,10 +3,7 @@ import { readFile, stat } from 'node:fs/promises'
 import path from 'node:path'
 import type { PRInfo } from '../../../shared/github/pull-requests/pull-request-types'
 import type { Repo } from '../../../shared/repository/repo-types'
-import {
-  readWorkspaceReviewPR,
-  type PRCacheView
-} from '../../../shared/sidebar-list/feed-facts/workspace-review-facts'
+import type { PRCacheView } from '../../../shared/sidebar-list/feed-facts/workspace-review-facts'
 import type { Worktree } from '../../../shared/worktree/types'
 import { isWorkspaceCleanupHeadLanded } from '../../../shared/workspace-cleanup/workspace-cleanup'
 import { readLocalWorktreeGitDir } from './workspace-cleanup-activity'
@@ -34,6 +31,10 @@ import {
   type WorkspaceCleanupRepoRefs
 } from './workspace-cleanup-merge-evidence'
 import {
+  readWorkspaceCleanupReview,
+  type WorkspaceCleanupHostedReview
+} from './workspace-cleanup-hosted-reviews'
+import {
   WORKSPACE_CLEANUP_GIT_READ_TIMEOUT_MS,
   WorkspaceCleanupScanCancelledError,
   withWorkspaceCleanupTimeout
@@ -50,7 +51,8 @@ export type WorkspaceCleanupRepoEvidenceReuse = {
   read: (
     worktree: Worktree,
     coordinatorBranch: string | null | undefined,
-    parts: WorkspaceCleanupGitEvidenceParts
+    parts: WorkspaceCleanupGitEvidenceParts,
+    hostedReview?: WorkspaceCleanupHostedReview
   ) => Promise<WorkspaceCleanupEvidenceRead>
   /** The checkout's filesystem stopped answering: read the repo's remaining rows fresh. */
   markFilesystemStalled: () => void
@@ -154,7 +156,8 @@ function repoEvidenceReuse(args: {
   let remoteRefs: Promise<WorkspaceCleanupRemoteRefs | null> | undefined
   const readKeys = async (
     worktree: Worktree,
-    coordinatorBranch: string | null | undefined
+    coordinatorBranch: string | null | undefined,
+    hostedReview: WorkspaceCleanupHostedReview | undefined
   ): Promise<EvidenceKeys | null> => {
     // Always re-verify prunable checkouts fresh on disk rather than reusing cached absence.
     if (worktree.prunable) {
@@ -171,7 +174,7 @@ function repoEvidenceReuse(args: {
       resolveWorkspaceCleanupBaseOid(worktree, repo, repoRefs),
       coordinatorBranch ? repoRefs.commitOid(`refs/heads/${coordinatorBranch}`) : null
     ])
-    const review = readWorkspaceReviewPR(worktree, repo, prCache)
+    const review = readWorkspaceCleanupReview(worktree, repo, prCache, hostedReview)
     const branchName = worktree.branch.replace(/^refs\/heads\//, '')
     return {
       local: JSON.stringify([
@@ -186,12 +189,7 @@ function repoEvidenceReuse(args: {
         // Status reads upstream ahead/behind, and the upstream is usually the same-named remote branch.
         remotes.oidsByBranch.get(branchName) ?? []
       ]),
-      review: JSON.stringify([
-        coordinatorBranch ?? null,
-        review
-          ? [review.number, review.state, review.headSha, review.confirmedContainedHeadOid]
-          : null
-      ]),
+      review: JSON.stringify([coordinatorBranch ?? null, review]),
       drift: JSON.stringify([baseOid, coordinatorOid]),
       remotes: remotes.hash
     }
@@ -199,15 +197,14 @@ function repoEvidenceReuse(args: {
   // The index read cannot cancel: after one timeout, stop queueing more on a hung mount.
   let filesystemStalled = false
   const readKeysWithinDeadline = async (
-    worktree: Worktree,
-    coordinatorBranch: string | null | undefined
+    ...args: Parameters<typeof readKeys>
   ): Promise<EvidenceKeys | null> => {
     if (filesystemStalled) {
       return null
     }
     try {
       return await withWorkspaceCleanupTimeout(
-        () => readKeys(worktree, coordinatorBranch).catch(() => null),
+        () => readKeys(...args).catch(() => null),
         WORKSPACE_CLEANUP_GIT_READ_TIMEOUT_MS,
         'Timed out reading the cleanup evidence fingerprint.',
         signal
@@ -225,8 +222,8 @@ function repoEvidenceReuse(args: {
     markFilesystemStalled: () => {
       filesystemStalled = true
     },
-    read: async (worktree, coordinatorBranch, parts) => {
-      const keys = await readKeysWithinDeadline(worktree, coordinatorBranch)
+    read: async (worktree, coordinatorBranch, parts, hostedReview) => {
+      const keys = await readKeysWithinDeadline(worktree, coordinatorBranch, hostedReview)
       const saved = prior.get(worktree.id)
       const entry = keys ? saved : undefined
       const localUnchanged = Boolean(keys && entry && entry.keys.local === keys.local)
@@ -241,7 +238,7 @@ function repoEvidenceReuse(args: {
         keys && entry && (!localUnchanged || entry.keys.review !== keys.review)
       )
       if (!budget.admit(worktree.id, urgent)) {
-        if (!localUnchanged || !entry) {
+        if (!localUnchanged || !entry || entry.keys.review !== keys?.review) {
           backlog.count += 1
           if (saved) {
             // A changed row stays urgent next pass; one whose keys were unreadable is compared then, not re-read.

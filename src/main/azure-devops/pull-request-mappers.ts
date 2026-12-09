@@ -44,6 +44,7 @@ export type AzureDevOpsPullRequestInfo = {
   updatedAt: string
   mergeable: PRMergeableState
   headSha?: string
+  baseRefName?: string
 }
 
 export function mapAzureDevOpsPullRequestState(
@@ -153,6 +154,7 @@ export function mapAzureDevOpsPullRequest(
     ...(checksSummary ? { checksSummary } : {}),
     updatedAt: raw.closedDate ?? raw.creationDate ?? '',
     mergeable: mapAzureDevOpsMergeable(raw.mergeStatus),
-    ...(headSha ? { headSha } : {})
+    ...(headSha ? { headSha } : {}),
+    ...(raw.targetRefName ? { baseRefName: raw.targetRefName.replace(/^refs\/heads\//, '') } : {})
   }
 }

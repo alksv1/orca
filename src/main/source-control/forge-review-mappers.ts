@@ -29,6 +29,7 @@ export function mapGitLabReview(mr: MRInfo): HostedReviewInfo {
     mergeable: mr.mergeable,
     ...(mr.mergeStateStatus !== undefined ? { mergeStateStatus: mr.mergeStateStatus } : {}),
     ...(mr.headSha ? { headSha: mr.headSha } : {}),
+    ...(mr.baseRefName ? { baseRefName: mr.baseRefName } : {}),
     ...(mr.projectRef ? { gitlabProject: mr.projectRef } : {}),
     ...(mr.conflictSummary ? { conflictSummary: mr.conflictSummary } : {})
   }
@@ -45,7 +46,8 @@ export function mapBitbucketReview(pr: BitbucketPullRequestInfo): HostedReviewIn
     ...(pr.checksSummary ? { checksSummary: pr.checksSummary } : {}),
     updatedAt: pr.updatedAt,
     mergeable: pr.mergeable,
-    ...(pr.headSha ? { headSha: pr.headSha } : {})
+    ...(pr.headSha ? { headSha: pr.headSha } : {}),
+    ...(pr.baseRefName ? { baseRefName: pr.baseRefName } : {})
   }
 }
 
@@ -60,7 +62,8 @@ export function mapAzureDevOpsReview(pr: AzureDevOpsPullRequestInfo): HostedRevi
     ...(pr.checksSummary ? { checksSummary: pr.checksSummary } : {}),
     updatedAt: pr.updatedAt,
     mergeable: pr.mergeable,
-    ...(pr.headSha ? { headSha: pr.headSha } : {})
+    ...(pr.headSha ? { headSha: pr.headSha } : {}),
+    ...(pr.baseRefName ? { baseRefName: pr.baseRefName } : {})
   }
 }
 
@@ -74,6 +77,7 @@ export function mapGiteaReview(pr: GiteaPullRequestInfo): HostedReviewInfo {
     status: pr.status,
     updatedAt: pr.updatedAt,
     mergeable: pr.mergeable,
-    ...(pr.headSha ? { headSha: pr.headSha } : {})
+    ...(pr.headSha ? { headSha: pr.headSha } : {}),
+    ...(pr.baseRefName ? { baseRefName: pr.baseRefName } : {})
   }
 }

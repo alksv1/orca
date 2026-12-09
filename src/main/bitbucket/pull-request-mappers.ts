@@ -22,6 +22,7 @@ export type RawBitbucketPullRequest = {
     }
     commit?: {
       hash?: string
+      links?: { self?: { href?: string } }
     } | null
     repository?: { full_name?: string | null } | null
   }
@@ -43,6 +44,7 @@ export type BitbucketPullRequestInfo = {
   updatedAt: string
   mergeable: PRMergeableState
   headSha?: string
+  baseRefName?: string
 }
 
 export type RawBitbucketBuildStatus = {
@@ -123,6 +125,7 @@ export function mapBitbucketPullRequest(
     ...(checksSummary ? { checksSummary } : {}),
     updatedAt: raw.updated_on ?? '',
     mergeable: 'UNKNOWN',
-    ...(headSha ? { headSha } : {})
+    ...(headSha ? { headSha } : {}),
+    ...(raw.destination?.branch?.name ? { baseRefName: raw.destination.branch.name } : {})
   }
 }

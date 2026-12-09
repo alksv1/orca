@@ -4,10 +4,7 @@ import { resolveDefaultBaseRefViaExec } from '../../../shared/git/refs/git-defau
 import { localBranchHasNoUnmergedChanges } from '../../git/refs/resolution/local-branch-merge-proof'
 import type { PRInfo } from '../../../shared/github/pull-requests/pull-request-types'
 import type { Repo } from '../../../shared/repository/repo-types'
-import {
-  readWorkspaceReviewPR,
-  type PRCacheView
-} from '../../../shared/sidebar-list/feed-facts/workspace-review-facts'
+import type { PRCacheView } from '../../../shared/sidebar-list/feed-facts/workspace-review-facts'
 import { isFullGitObjectId } from '../../git/refs/resolution/commit-object-ref'
 import {
   resolveWorktreeAddBaseRef,
@@ -15,6 +12,12 @@ import {
 } from '../../../shared/worktree/base-refs/base-ref'
 import type { Worktree } from '../../../shared/worktree/types'
 import type { WorkspaceCleanupMergeEvidence } from '../../../shared/workspace-cleanup/workspace-cleanup'
+import type { LocalProjectWorktreeGitOptions } from '../../workspaces/execution-host/project-runtime-git-options'
+import {
+  mergedReviewContainsHead,
+  readWorkspaceCleanupReview,
+  type WorkspaceCleanupHostedReview
+} from './workspace-cleanup-hosted-reviews'
 import {
   WORKSPACE_CLEANUP_GIT_READ_TIMEOUT_MS,
   WorkspaceCleanupScanCancelledError,
@@ -22,6 +25,11 @@ import {
 } from './workspace-cleanup-scan-primitives'
 
 type CleanupGit = (argv: string[]) => Promise<{ stdout: string }>
+type CleanupMergeReadOptions = {
+  missingCheckout?: boolean
+  hostedReview?: WorkspaceCleanupHostedReview
+  localGitOptions?: LocalProjectWorktreeGitOptions
+}
 
 /** One scan's branch lookups for a repo: `refs/heads` and `refs/remotes` are shared by all of its worktrees. */
 export type WorkspaceCleanupRepoRefs = {
@@ -55,7 +63,7 @@ export function createWorkspaceCleanupRepoRefs(
   }
 }
 
-/** Offline: local refs and the cached PR only, so a stale cache can miss a merge but never invent one. */
+/** Offline: prove against local refs and the scan's hosted-review snapshot. */
 export async function readWorkspaceCleanupMergeEvidence(
   worktree: Worktree,
   repo: Repo,
@@ -63,20 +71,12 @@ export async function readWorkspaceCleanupMergeEvidence(
   repoRefs: WorkspaceCleanupRepoRefs,
   signal?: AbortSignal,
   coordinatorBranch?: string | null,
-  options?: { missingCheckout?: boolean }
+  options?: CleanupMergeReadOptions
 ): Promise<WorkspaceCleanupMergeEvidence | undefined> {
   try {
     return await withWorkspaceCleanupTimeout(
       (signal) =>
-        readMergeEvidence(
-          worktree,
-          repoRefs,
-          repo,
-          prCache,
-          signal,
-          coordinatorBranch,
-          options?.missingCheckout === true
-        ),
+        readMergeEvidence(worktree, repoRefs, repo, prCache, signal, coordinatorBranch, options),
       WORKSPACE_CLEANUP_GIT_READ_TIMEOUT_MS,
       'Timed out reading merge evidence.',
       signal
@@ -115,7 +115,7 @@ async function readMergeEvidence(
   prCache: PRCacheView<PRInfo>,
   signal: AbortSignal,
   coordinatorBranch: string | null | undefined,
-  missingCheckout: boolean
+  { missingCheckout, hostedReview, localGitOptions }: CleanupMergeReadOptions = {}
 ): Promise<WorkspaceCleanupMergeEvidence | undefined> {
   const gitCwd = missingCheckout ? repo.path : worktree.path
   const git = cleanupGit(gitCwd, signal)
@@ -153,18 +153,22 @@ async function readMergeEvidence(
       options: { signal }
     })
   const headInDefaultBranch = aheadOfDefault === 0 || (await headLandedIn(baseOid))
-  const review = readWorkspaceReviewPR(worktree, repo, prCache)
-  const head = headOid.toLowerCase()
+  const review = readWorkspaceCleanupReview(worktree, repo, prCache, hostedReview)
   const reviewContainsHead =
     review?.state === 'merged' &&
-    [review.headSha, review.confirmedContainedHeadOid].some(
-      (oid) => oid?.trim().toLowerCase() === head
-    )
+    (await mergedReviewContainsHead({
+      review,
+      headOid,
+      git,
+      gitCwd,
+      localGitOptions,
+      signal
+    }))
   const mergedReview =
     review?.state === 'merged'
       ? {
           number: review.number,
-          provider: 'github' as const,
+          provider: review.provider,
           containsHead: reviewContainsHead,
           // aheadOfDefault === 0 already lands via Git ancestry; skip extra branch ref reads on already-merged rows.
           ...(reviewContainsHead && aheadOfDefault > 0 && (await isBranchAtHead())
@@ -176,7 +180,7 @@ async function readMergeEvidence(
     review?.state === 'closed'
       ? {
           number: review.number,
-          provider: 'github' as const
+          provider: review.provider
         }
       : undefined
   // Only worth proving when HEAD has not already landed another way.

@@ -4,18 +4,15 @@ import type { GitStatusResult } from '../../../shared/git/status/git-status-type
 import type { Repo } from '../../../shared/repository/repo-types'
 import type { Worktree } from '../../../shared/worktree/types'
 import type { PRInfo } from '../../../shared/github/pull-requests/pull-request-types'
+import type { WorkspaceCleanupHostedReview } from './workspace-cleanup-hosted-reviews'
 import type { PRCacheView } from '../../../shared/sidebar-list/feed-facts/workspace-review-facts'
-import {
-  isWorkspaceCleanupHeadLanded,
-  type WorkspaceCleanupBlocker,
-  type WorkspaceCleanupMergeEvidence
+import type {
+  WorkspaceCleanupBlocker,
+  WorkspaceCleanupMergeEvidence
 } from '../../../shared/workspace-cleanup/workspace-cleanup'
 import { isFolderRepo } from '../../../shared/repository/repo-kind'
-import {
-  readWorkspaceCleanupMergeEvidence,
-  readWorkspaceCleanupUnpushedCommitCount,
-  type WorkspaceCleanupRepoRefs
-} from './workspace-cleanup-merge-evidence'
+import type { WorkspaceCleanupRepoRefs } from './workspace-cleanup-merge-evidence'
+import { readRefGitEvidence } from './workspace-cleanup-ref-evidence'
 import type { LocalProjectWorktreeGitOptions } from '../../workspaces/execution-host/project-runtime-git-options'
 import { isMissingPrunableWorktreeRegistration } from '../../workspaces/removal/worktree-prunable-git-file'
 import {
@@ -133,7 +130,8 @@ async function readGitEvidence(
   signal?: AbortSignal,
   coordinatorBranch?: string | null,
   readHalves: WorkspaceCleanupGitEvidenceReader = readBothHalves,
-  localGitOptions?: LocalProjectWorktreeGitOptions
+  localGitOptions?: LocalProjectWorktreeGitOptions,
+  hostedReview?: WorkspaceCleanupHostedReview
 ): Promise<WorkspaceCleanupGitEvidence> {
   const route = resolveWorkspaceCleanupWorktreeGitRoute(repoRoute, worktree, repo)
   if (route.kind === 'host-mismatch') {
@@ -150,7 +148,17 @@ async function readGitEvidence(
   const halves = await readHalves({
     readLocal: () => readLocalGitEvidence(worktree, repo, signal, localGitOptions),
     readRefs: (local) =>
-      readRefGitEvidence(worktree, repo, prCache, repoRefs, local, signal, coordinatorBranch)
+      readRefGitEvidence(
+        worktree,
+        repo,
+        prCache,
+        repoRefs,
+        local,
+        signal,
+        coordinatorBranch,
+        localGitOptions,
+        hostedReview
+      )
   })
   if (halves === 'deferred') {
     // Unread is not an error: absent evidence keeps the workspace without blaming Git.
@@ -230,58 +238,6 @@ async function readLocalGitEvidence(
     dirtyFileCount: countWorkspaceCleanupDirtyFiles(status),
     atRiskLocalFiles: await readCleanupAtRiskLocalFiles(worktree, repo, signal),
     branch: status.branch ?? ''
-  }
-}
-
-async function readRefGitEvidence(
-  worktree: Worktree,
-  repo: Repo,
-  prCache: PRCacheView<PRInfo>,
-  repoRefs: WorkspaceCleanupRepoRefs,
-  local: WorkspaceCleanupLocalGitEvidence,
-  signal: AbortSignal | undefined,
-  coordinatorBranch: string | null | undefined
-): Promise<WorkspaceCleanupRefGitEvidence> {
-  const missingCheckout = local.missingCheckout === true
-  const effectiveWorktree =
-    local.branch !== undefined ? { ...worktree, branch: local.branch } : worktree
-  const merge = await readWorkspaceCleanupMergeEvidence(
-    effectiveWorktree,
-    repo,
-    prCache,
-    repoRefs,
-    signal,
-    coordinatorBranch,
-    missingCheckout ? { missingCheckout: true } : undefined
-  )
-  const mergeField = merge ? { merge } : {}
-  // Commits already in the base, a merged review or the coordinator's branch are not at risk, even after a squash rewrote them.
-  if (isWorkspaceCleanupHeadLanded(merge)) {
-    return { ...mergeField, unpushed: null }
-  }
-  if (local.upstreamAhead !== null && local.upstreamAhead > 0) {
-    return { ...mergeField, unpushed: 'unpushed-commits' }
-  }
-  if (!local.clean) {
-    return { ...mergeField, unpushed: null }
-  }
-  // A deleted remote branch still reads as an upstream 0 ahead; only `--remotes` proves the commits exist there.
-  const unpushedCommitCount = await readWorkspaceCleanupUnpushedCommitCount(
-    worktree,
-    repo,
-    repoRefs,
-    missingCheckout,
-    signal
-  )
-  return {
-    ...mergeField,
-    unpushed:
-      unpushedCommitCount === null
-        ? 'unknown-base'
-        : unpushedCommitCount > 0
-          ? 'unpushed-commits'
-          : null,
-    ...(unpushedCommitCount === 0 ? { headOnRemote: true } : {})
   }
 }
 

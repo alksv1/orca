@@ -1,5 +1,6 @@
 import { gitExecFileAsync, gitExecFileAsyncBuffer } from '../git/command-runner/git-exec-file'
 import { gitOptionsForWorktree } from '../git/command-runner/git-runtime-options'
+import { offlineGitEnv } from '../git/command-runner/git-environment/git-process-env'
 import { createLocalGitObjectQuarantine } from '../git/objects/local-git-object-quarantine'
 import { withLocalGitCapabilityCacheForExecution } from '../git/command-runner/host-routing/git-capability-state'
 import { isUnsupportedMergeTreeWriteTreeError } from '../../shared/git/branches/git-merge-tree-capability'
@@ -28,6 +29,7 @@ export async function mergedReviewHeadIsEquivalent(args: {
   reviewHeadOid: string | undefined
   baseBranchName: string | undefined
   headOid: string
+  signal?: AbortSignal
 }): Promise<boolean> {
   const reviewHead = args.reviewHeadOid?.trim().toLowerCase() ?? ''
   const head = args.headOid.trim().toLowerCase()
@@ -45,7 +47,8 @@ export async function mergedReviewHeadIsEquivalent(args: {
   }
   try {
     const gitOptions = {
-      ...gitOptionsForWorktree(args.repoPath, args.localGitOptions),
+      ...gitOptionsForWorktree(args.repoPath, { ...args.localGitOptions, signal: args.signal }),
+      ...(args.signal ? { env: offlineGitEnv() } : {}),
       timeout: 10_000
     }
     // Missing review objects may arrive on the next fetch; do not retain that inconclusive result.
@@ -79,7 +82,8 @@ export async function mergedReviewHeadIsEquivalent(args: {
           args.localGitOptions,
           reviewHead,
           baseTips,
-          head
+          head,
+          args.signal
         )
       } catch {
         return 'unproven'
@@ -96,9 +100,14 @@ async function proveEquivalence(
   localGitOptions: HostedReviewLocalGitOptions,
   reviewHead: string,
   baseTips: string[],
-  head: string
+  head: string,
+  signal?: AbortSignal
 ): Promise<Proof> {
-  const gitOptions = { ...gitOptionsForWorktree(repoPath, localGitOptions), timeout: 10_000 }
+  const gitOptions = {
+    ...gitOptionsForWorktree(repoPath, { ...localGitOptions, signal }),
+    ...(signal ? { env: offlineGitEnv() } : {}),
+    timeout: 10_000
+  }
   const read = async (argv: string[]) => (await gitExecFileAsync(argv, gitOptions)).stdout.trim()
   const headTree = await read(['rev-parse', '--verify', `${head}^{tree}`])
   for (const baseTip of baseTips) {
@@ -126,7 +135,10 @@ async function proveEquivalence(
             try {
               // Quarantine the throwaway merged tree; probe support before older Git sees a quarantine.
               const { stdout } = capabilities.isKnownSupported('merge-tree-write-tree')
-                ? await createLocalGitObjectQuarantine(repoPath, localGitOptions).run(run)
+                ? await createLocalGitObjectQuarantine(repoPath, {
+                    ...localGitOptions,
+                    signal
+                  }).run(run)
                 : await run(undefined)
               return stdout.split('\n', 1)[0].trim() === headTree
             } catch (error) {

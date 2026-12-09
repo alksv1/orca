@@ -18,7 +18,7 @@ export type RawGiteaPullRequest = {
     sha?: string | null
     repo?: { full_name?: string | null } | null
   } | null
-  base?: { repo?: { full_name?: string | null } | null } | null
+  base?: { ref?: string | null; repo?: { full_name?: string | null } | null } | null
 }
 
 export type GiteaPullRequestInfo = {
@@ -30,6 +30,7 @@ export type GiteaPullRequestInfo = {
   updatedAt: string
   mergeable: PRMergeableState
   headSha?: string
+  baseRefName?: string
 }
 
 export type RawGiteaCombinedStatus = {
@@ -138,6 +139,7 @@ export function mapGiteaPullRequest(
     status,
     updatedAt: raw.updated_at ?? '',
     mergeable: mapGiteaMergeable(raw),
-    ...(headSha ? { headSha } : {})
+    ...(headSha ? { headSha } : {}),
+    ...(raw.base?.ref ? { baseRefName: raw.base.ref } : {})
   }
 }

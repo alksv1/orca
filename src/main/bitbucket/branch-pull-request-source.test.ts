@@ -112,6 +112,48 @@ it('finds an open PR older than a full page of closed ones', async () => {
   await expect(lookup()).resolves.toMatchObject({ number: 5, state: 'open' })
 })
 
+it('returns the full commit ID for an implicit merged PR when cleanup requests history', async () => {
+  const merged = review(9, 'team/repo', 'team/repo', 'MERGED')
+  const fullHead = '0123456789abcdef0123456789abcdef01234567'
+  vi.stubGlobal('fetch', (input: string | URL) => {
+    switch (new URL(input).pathname) {
+      case '/2.0/repositories/team/repo/pullrequests':
+        return Response.json({
+          values: [
+            {
+              ...merged,
+              source: {
+                ...merged.source,
+                commit: {
+                  hash: '0123456789ab',
+                  links: {
+                    self: {
+                      href: 'https://api.bitbucket.org/2.0/repositories/team/repo/commit/0123456789ab'
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        })
+      case '/2.0/repositories/team/repo/commit/0123456789ab':
+        return Response.json({ hash: fullHead })
+      default:
+        return new Response(null, { status: 404 })
+    }
+  })
+
+  await expect(
+    getBitbucketPullRequestForBranchOrThrow('/repo', 'fix', null, null, {
+      includeMergedHistory: true
+    })
+  ).resolves.toMatchObject({
+    state: 'merged',
+    number: 9,
+    headSha: '0123456789abcdef0123456789abcdef01234567'
+  })
+})
+
 it("finds the own open PR behind a stranger's and a newer own closed one", async () => {
   servePulls(
     review(9, 'stranger/repo'),

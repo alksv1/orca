@@ -69,7 +69,8 @@ export function hostedReviewBranchCacheKey(identity: HostedReviewBranchCacheIden
     identity.linkedGiteaPR ?? '',
     identity.localGitExecOptions ? JSON.stringify(identity.localGitExecOptions) : '',
     // A selected-base miss cannot answer a branch-wide read or authorize another base.
-    identity.creationBaseBranch ?? ''
+    identity.creationBaseBranch ?? '',
+    identity.includeMergedHistory === true ? 'history' : ''
   ].join(KEY_SEPARATOR)
 }
 
@@ -97,6 +98,19 @@ function isFresh(entry: CacheEntry, headOid: string | null, active: boolean): bo
     }
   }
   return Date.now() - entry.fetchedAt < refreshIntervalMs(entry, active)
+}
+
+export function peekHostedReviewBranchCache(
+  identity: HostedReviewBranchCacheIdentity,
+  headOid: string | null
+): HostedReviewInfo | null {
+  const key = hostedReviewBranchCacheKey(identity)
+  const cached = entries.get(key)
+  // Merged evidence is immutable and open answers only protect a row. Closed reviews can reopen.
+  return cached &&
+    (cached.review?.state !== 'closed' || isFresh(cached, headOid, isActiveBranch(key)))
+    ? cached.review
+    : null
 }
 
 function storeEntry(key: string, entry: CacheEntry): void {

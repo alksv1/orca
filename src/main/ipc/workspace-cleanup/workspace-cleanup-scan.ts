@@ -29,6 +29,7 @@ import {
   throwIfWorkspaceCleanupScanAborted
 } from './workspace-cleanup-scan-primitives'
 import { createWorkspaceCleanupRepoRefs } from './workspace-cleanup-merge-evidence'
+import { loadWorkspaceCleanupHostedReviews } from './workspace-cleanup-hosted-reviews'
 import {
   createWorkspaceCleanupProgressEmitter,
   type WorkspaceCleanupScanOptions,
@@ -218,6 +219,7 @@ async function scanLocalRepoWorkspaces(
   if (reportDiscoveredUpfront) {
     getRepoBotHolds()
   }
+  const hostedReviews = await loadWorkspaceCleanupHostedReviews({ ...args, ...discovered })
   // Stat cannot cancel: after one timeout, use persisted activity rather than queueing more work on a hung mount.
   let activityStatsUnavailable = false
   const fsActivityCache: WorkspaceCleanupFsActivityCache = new Map()
@@ -269,6 +271,7 @@ async function scanLocalRepoWorkspaces(
         scannedAt,
         route,
         prCache,
+        hostedReview: hostedReviews.get(worktree.id),
         // Defer Git for active rows during fleet scans; forced removal preflight and prunable rows read fresh evidence.
         skipGit:
           skipGitWorktreeIds.has(worktreeWithActivity.id) ||

@@ -27,6 +27,7 @@ import {
   loadStoredBitbucketCredential
 } from './credential-store'
 import { resolveBitbucketAuthConfig, storedAuthConfig } from './resolve-auth'
+import { readBitbucketMergedPullRequestHead } from './merged-pull-request-head'
 
 const REQUEST_TIMEOUT_MS = 5000
 // Bounds polling cost for commits with very many statuses.
@@ -103,7 +104,8 @@ async function requestJson<T>(
       }
       return null
     }
-    return (await response.json()) as T
+    const data: T = await response.json()
+    return data
   } catch (error) {
     if (throwOnFailure) {
       throw error
@@ -161,11 +163,16 @@ async function getBuildStatus(
 
 async function normalizePullRequest(
   repo: BitbucketRepoRef,
-  raw: RawBitbucketPullRequest
+  raw: RawBitbucketPullRequest,
+  includeMergedHistory?: boolean
 ): Promise<BitbucketPullRequestInfo | null> {
-  const headSha = raw.source?.commit?.hash?.trim()
-  const { status, checksSummary } = await getBuildStatus(repo, headSha)
-  return mapBitbucketPullRequest(raw, status, checksSummary)
+  const merged = includeMergedHistory && mapBitbucketPullRequestState(raw.state) === 'merged'
+  const [{ status, checksSummary }, headSha] = await Promise.all([
+    getBuildStatus(repo, raw.source?.commit?.hash?.trim()),
+    merged ? readBitbucketMergedPullRequestHead(raw, requestJson) : undefined
+  ])
+  const pr = mapBitbucketPullRequest(raw, status, checksSummary)
+  return merged && pr ? { ...pr, headSha } : pr
 }
 
 // Avoid keychain prompts: validate stored credentials only when the secret is already cached.
@@ -223,7 +230,7 @@ export async function getBitbucketPullRequestForBranch(
   branch: string,
   linkedPRNumber?: number | null,
   connectionId?: string | null,
-  options: HostedReviewExecutionOptions = {},
+  options: HostedReviewExecutionOptions & { includeMergedHistory?: boolean } = {},
   throwOnFailure = false
 ): Promise<BitbucketPullRequestInfo | null> {
   const branchName = branch.replace(/^refs\/heads\//, '')
@@ -245,7 +252,7 @@ export async function getBitbucketPullRequestForBranch(
       true
     )
     if (raw) {
-      return normalizePullRequest(repo, raw)
+      return normalizePullRequest(repo, raw, options.includeMergedHistory)
     }
   }
 
@@ -275,7 +282,7 @@ export async function getBitbucketPullRequestForBranch(
     if (raw) {
       const state = mapBitbucketPullRequestState(raw.state)
       // Exclude implicit merged matches so they cannot block a new PR on the branch.
-      const isMergedImplicitMatch = state === 'merged'
+      const isMergedImplicitMatch = state === 'merged' && !options.includeMergedHistory
       const hideOnDefaultBranch = await shouldHideNonOpenReviewOnDefaultBranch({
         state,
         reviewNumber: raw.id ?? null,
@@ -286,7 +293,7 @@ export async function getBitbucketPullRequestForBranch(
         localGitOptions
       })
       if (!isMergedImplicitMatch && !hideOnDefaultBranch) {
-        return normalizePullRequest(repo, raw)
+        return normalizePullRequest(repo, raw, options.includeMergedHistory)
       }
     }
   }
@@ -300,7 +307,7 @@ export function getBitbucketPullRequestForBranchOrThrow(
   branch: string,
   linkedPRNumber?: number | null,
   connectionId?: string | null,
-  options: HostedReviewExecutionOptions = {}
+  options: HostedReviewExecutionOptions & { includeMergedHistory?: boolean } = {}
 ): Promise<BitbucketPullRequestInfo | null> {
   return getBitbucketPullRequestForBranch(
     repoPath,
@@ -310,12 +317,4 @@ export function getBitbucketPullRequestForBranchOrThrow(
     options,
     true
   )
-}
-
-export async function getBitbucketRepoSlug(
-  repoPath: string,
-  connectionId?: string | null,
-  options: HostedReviewExecutionOptions = {}
-): Promise<BitbucketRepoRef | null> {
-  return getBitbucketRepoRef(repoPath, connectionId, getHostedReviewLocalGitOptions(options))
 }

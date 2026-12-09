@@ -15,6 +15,7 @@ import {
   type HostedReviewExecutionOptions
 } from '../source-control/hosted-review-git-options'
 import { requestJsonAtBase, type GiteaRequestOptions } from './api-request'
+import { readGiteaMergedPullRequestHead } from './merged-pull-request-head'
 import {
   getGiteaAuthConfig,
   giteaApiBaseUrlForRepo,
@@ -71,10 +72,17 @@ async function getCommitStatus(
 
 async function normalizePullRequest(
   repo: GiteaRepoRef,
-  raw: RawGiteaPullRequest
+  raw: RawGiteaPullRequest,
+  apiBase = giteaApiBaseUrlForRepo(repo)
 ): Promise<GiteaPullRequestInfo | null> {
   const status = await getCommitStatus(repo, raw.head?.sha?.trim())
-  return mapGiteaPullRequest(raw, status)
+  const pr = mapGiteaPullRequest(raw, status)
+  return pr?.state === 'merged'
+    ? {
+        ...pr,
+        headSha: await readGiteaMergedPullRequestHead(apiBase, encodedRepoPath(repo), pr.number)
+      }
+    : pr
 }
 
 async function readPullRequests(
@@ -257,7 +265,7 @@ export async function getGiteaPullRequestForBranch(
         localGitOptions: getHostedReviewLocalGitOptions(options)
       }))
     if (!hideOnDefaultBranch) {
-      const review = await normalizePullRequest(repo, raw)
+      const review = await normalizePullRequest(repo, raw, apiBase)
       if (!review && creationBase) {
         throw new Error('Gitea returned an invalid pull request')
       }
@@ -273,7 +281,7 @@ export async function getGiteaPullRequestForBranch(
       throwOnFailure
     )
     if (linked) {
-      return normalizePullRequest(repo, linked)
+      return normalizePullRequest(repo, linked, apiBase)
     }
   }
   if (scan?.status === 'capped' && creationBase && !raw) {
@@ -290,7 +298,7 @@ export async function getGiteaPullRequestForBranch(
       await readPullRequests(apiBase, pullsPath, { limit: 1 })
       return null
     }
-    const review = await normalizePullRequest(repo, exact)
+    const review = await normalizePullRequest(repo, exact, apiBase)
     if (!review || !matchesBranch(exact, branchName)) {
       throw new Error('Gitea returned an invalid pull request')
     }
