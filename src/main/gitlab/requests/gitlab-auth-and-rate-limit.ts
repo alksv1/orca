@@ -6,10 +6,7 @@ import type {
 } from '../../../shared/gitlab/gitlab-types'
 import { acquire, glabApiWithHeaders, release } from './glab-request-admission'
 import { glabExecFileAsync } from '../../git/command-runner/hosted-cli/glab-exec-file'
-import {
-  parseGlabAuthStatusHosts,
-  rememberGlabKnownHosts
-} from '../projects/gitlab-known-host-probe'
+import { rememberGlabAuthStatus } from '../projects/gitlab-known-host-probe'
 
 const GITLAB_RATE_LIMIT_CACHE_TTL_MS = 30_000
 const GITLAB_RATE_LIMIT_CACHE_MAX_ENTRIES = 64
@@ -56,9 +53,8 @@ export async function diagnoseAuth(): Promise<GitLabAuthDiagnostic> {
       allowDefaultWslFallback: false
     })
     const output = `${stdout}\n${stderr}`
-    const hosts = parseGlabAuthStatusHosts(output)
     // Advance provider cache identity after auth refresh so stale negative results cannot persist.
-    rememberGlabKnownHosts(hosts)
+    const hosts = rememberGlabAuthStatus(output)
     return {
       glabAvailable: true,
       authenticated:

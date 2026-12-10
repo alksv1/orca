@@ -15,11 +15,12 @@ const GLAB_KNOWN_HOSTS_TIMEOUT_MS = 10_000
 const UNAUTHENTICATED_HOSTS_MAX_ENTRIES = 128
 export const KNOWN_HOSTS_CACHE_MAX_ENTRIES = 128
 export const KNOWN_HOSTS_FAILURE_INITIAL_BACKOFF_MS = 15_000
-const knownHostsCacheByExecutionContext = new Map<string, readonly string[]>()
+type HostInventory = { hosts: string[]; subfolders: ReadonlyMap<string, string> }
+const knownHostsCacheByExecutionContext = new Map<string, HostInventory>()
 // Failed probes back off exponentially (capped) so locked keyrings are not re-prompted on every poll.
 const knownHostsFailureBackoff = new Map<
   string,
-  { retryAt: number; delayMs: number; hosts: readonly string[] }
+  HostInventory & { retryAt: number; delayMs: number }
 >()
 const knownHostsInFlightByExecutionContext: CoalescedProbes<readonly string[]> = new Map()
 const unauthenticatedHostExpiries = new Map<string, number>()
@@ -106,12 +107,17 @@ export function rememberGlabHostUnauthenticated(
   }
 }
 
-export function rememberGlabKnownHost(
+export function getGlabHostSubfolder(
   host: string,
   connectionId?: string | null,
   localGitOptions: LocalGitExecOptions = {}
-): void {
-  rememberGlabKnownHosts([host], connectionId, localGitOptions)
+): string | undefined {
+  const key = knownHostsExecutionKey(connectionId, localGitOptions)
+  const normalizedHost = normalizeGitLabHost(host)
+  return (
+    knownHostsCacheByExecutionContext.get(key)?.subfolders.get(normalizedHost) ??
+    knownHostsFailureBackoff.get(key)?.subfolders.get(normalizedHost)
+  )
 }
 
 export function getGlabPartialHosts(
@@ -123,39 +129,45 @@ export function getGlabPartialHosts(
   )
 }
 
-export function rememberGlabKnownHosts(
-  hosts: readonly string[],
+export function rememberGlabAuthStatus(
+  output: string,
   connectionId?: string | null,
-  localGitOptions: LocalGitExecOptions = {}
-): void {
+  localGitOptions: LocalGitExecOptions = {},
+  confirmedHost?: string
+): string[] {
+  const status = parseGlabAuthStatus(output)
+  const hosts = confirmedHost ? [confirmedHost] : status.hosts
   const key = knownHostsExecutionKey(connectionId, localGitOptions)
   const partial = knownHostsFailureBackoff.get(key)
   knownHostsFailureBackoff.delete(key)
-  const cached = knownHostsCacheByExecutionContext.get(key) ?? DEFAULT_GITLAB_HOSTS
-  const seen = new Set(cached.map(normalizeGitLabHost))
-  const additions: string[] = []
+  const cached = knownHostsCacheByExecutionContext.get(key)
+  const seen = new Set(cached?.hosts ?? DEFAULT_GITLAB_HOSTS)
   for (const host of hosts) {
     const normalizedHost = normalizeGitLabHost(host)
     if (seen.has(normalizedHost)) {
       continue
     }
     seen.add(normalizedHost)
-    additions.push(normalizedHost)
     unauthenticatedHostExpiries.delete(
       unauthenticatedHostKey(normalizedHost, connectionId, localGitOptions)
     )
   }
-  if (additions.length === 0) {
-    if (!knownHostsCacheByExecutionContext.has(key) && partial?.hosts.length) {
-      knownHostsFailureBackoff.set(key, { hosts: partial.hosts, retryAt: 0, delayMs: 0 })
+  if (!cached && seen.size === DEFAULT_GITLAB_HOSTS.length) {
+    if (!cached && partial?.hosts.length) {
+      knownHostsFailureBackoff.set(key, { ...partial, retryAt: 0, delayMs: 0 })
     }
-    return
+    return hosts
   }
-  knownHostsCacheByExecutionContext.set(
-    key,
-    Array.from(new Set([...cached, ...additions, ...(partial?.hosts ?? [])]))
-  )
+  knownHostsCacheByExecutionContext.set(key, {
+    hosts: Array.from(new Set([...seen, ...(partial?.hosts ?? [])])),
+    subfolders: new Map([
+      ...(cached?.subfolders ?? []),
+      ...(partial?.subfolders ?? []),
+      ...status.subfolders
+    ])
+  })
   trimKnownHostsCache()
+  return hosts
 }
 
 export async function getGlabKnownHosts(
@@ -167,7 +179,7 @@ export async function getGlabKnownHosts(
   if (cached) {
     knownHostsCacheByExecutionContext.delete(key)
     knownHostsCacheByExecutionContext.set(key, cached)
-    return cached
+    return cached.hosts
   }
   if ((knownHostsFailureBackoff.get(key)?.retryAt ?? 0) > Date.now()) {
     return [...DEFAULT_GITLAB_HOSTS]
@@ -195,27 +207,39 @@ async function probeGlabKnownHosts(
         : {}),
       ...(localGitOptions.admissionTier ? { admissionTier: localGitOptions.admissionTier } : {})
     })
-    const hosts = parseGlabAuthStatusHosts(`${stdout}\n${stderr}`)
-    const remembered = knownHostsCacheByExecutionContext.get(key) ?? []
-    const partial = knownHostsFailureBackoff.get(key)?.hosts ?? []
+    const status = parseGlabAuthStatus(`${stdout}\n${stderr}`)
+    const remembered = knownHostsCacheByExecutionContext.get(key)
+    const partial = knownHostsFailureBackoff.get(key)
     const merged = Array.from(
-      new Set([...DEFAULT_GITLAB_HOSTS, ...remembered, ...partial, ...hosts])
+      new Set([
+        ...DEFAULT_GITLAB_HOSTS,
+        ...(remembered?.hosts ?? []),
+        ...(partial?.hosts ?? []),
+        ...status.hosts
+      ])
     )
     if (ownsKey()) {
       knownHostsFailureBackoff.delete(key)
-      knownHostsCacheByExecutionContext.set(key, merged)
+      knownHostsCacheByExecutionContext.set(key, {
+        hosts: merged,
+        subfolders: new Map([
+          ...(remembered?.subfolders ?? []),
+          ...(partial?.subfolders ?? []),
+          ...status.subfolders
+        ])
+      })
       trimKnownHostsCache()
     }
     return merged
   } catch (error) {
     if (ownsKey()) {
       const { stdout, stderr } = extractExecError(error)
-      const hosts = isCompletedGlabFailure(error)
-        ? parseGlabAuthenticatedHosts(`${stdout}\n${stderr}`)
-        : []
-      rememberKnownHostsFailure(key, hosts)
+      const status = isCompletedGlabFailure(error)
+        ? parseGlabAuthStatus(`${stdout}\n${stderr}`, true)
+        : { hosts: [], subfolders: new Map<string, string>() }
+      rememberKnownHostsFailure(key, status)
     }
-    return knownHostsCacheByExecutionContext.get(key) ?? [...DEFAULT_GITLAB_HOSTS]
+    return knownHostsCacheByExecutionContext.get(key)?.hosts ?? [...DEFAULT_GITLAB_HOSTS]
   }
 }
 
@@ -245,9 +269,9 @@ function parseGlabAuthenticatedHosts(output: string): string[] {
   return Array.from(hosts)
 }
 
-function rememberKnownHostsFailure(key: string, hosts: readonly string[]): void {
-  const partial = knownHostsFailureBackoff.get(key)?.hosts ?? []
-  const previousDelayMs = knownHostsFailureBackoff.get(key)?.delayMs
+function rememberKnownHostsFailure(key: string, status: HostInventory): void {
+  const partial = knownHostsFailureBackoff.get(key)
+  const previousDelayMs = partial?.delayMs
   const delayMs = previousDelayMs
     ? Math.min(previousDelayMs * 2, NEGATIVE_ENTRY_TTL_MS)
     : KNOWN_HOSTS_FAILURE_INITIAL_BACKOFF_MS
@@ -255,7 +279,8 @@ function rememberKnownHostsFailure(key: string, hosts: readonly string[]): void 
   knownHostsFailureBackoff.set(key, {
     retryAt: Date.now() + delayMs,
     delayMs,
-    hosts: Array.from(new Set([...partial, ...hosts]))
+    hosts: Array.from(new Set([...(partial?.hosts ?? []), ...status.hosts])),
+    subfolders: new Map([...(partial?.subfolders ?? []), ...status.subfolders])
   })
   while (knownHostsFailureBackoff.size > KNOWN_HOSTS_CACHE_MAX_ENTRIES) {
     const oldestKey = knownHostsFailureBackoff.keys().next().value
@@ -267,7 +292,14 @@ function rememberKnownHostsFailure(key: string, hosts: readonly string[]): void 
 }
 
 export function parseGlabAuthStatusHosts(output: string): string[] {
-  const hosts = new Set(parseGlabAuthenticatedHosts(output))
+  return parseGlabAuthStatus(output).hosts
+}
+
+function parseGlabAuthStatus(output: string, authenticatedOnly = false): HostInventory {
+  const authenticated = new Set(parseGlabAuthenticatedHosts(output))
+  const hosts = new Set(authenticated)
+  const subfolders = new Map<string, string>()
+  let host: string | undefined
   // Preserve non-default web ports so same-host services retain distinct identity.
   for (const line of stripAnsiEscapeSequences(output).split(/\r?\n/)) {
     const bareLine = line.trim()
@@ -276,8 +308,20 @@ export function parseGlabAuthStatusHosts(output: string): string[] {
       line === bareLine &&
       /^[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?(?::\d+)?$/.test(hostLine)
     ) {
-      hosts.add(hostLine.toLowerCase())
+      host = hostLine.toLowerCase()
+      if (!authenticatedOnly) {
+        hosts.add(host)
+      }
+    } else if (host && (!authenticatedOnly || authenticated.has(host))) {
+      const subfolder = line.match(/^[\t ]+(?:\u2713[\t ]+)?Subfolder: (\S+)$/)?.[1]
+      const endpointPath = line.match(
+        /^[\t ]+(?:\u2713[\t ]+)?REST API Endpoint: https?:\/\/[^/\s]+(\S*)\/api\/v4\/?$/
+      )?.[1]
+      const path = subfolder ?? endpointPath
+      if (path !== undefined) {
+        subfolders.set(host, path.replace(/^\/+|\/+$/g, ''))
+      }
     }
   }
-  return Array.from(hosts)
+  return { hosts: Array.from(hosts), subfolders }
 }
